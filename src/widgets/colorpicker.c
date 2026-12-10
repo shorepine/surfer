@@ -17,10 +17,11 @@
 
 #include <stdlib.h>
 
-#include "surfer.h"
+#include "surf_internal.h"
 #include "widget_touch.h"
 
 struct surf_colorpicker {
+    surf_owned   own;   /* freed with the root node */
     surf_node    *root, *sq, *strip, *mark, *mark_in, *hmark;
     surf_image   *sq_img, *strip_img;
     int16_t       size, sw;         /* square side, strip width */
@@ -153,6 +154,14 @@ static void cp_touch(surf_node *n, const surf_touch *t, void *user)
     report(c);
 }
 
+static void colorpicker_dispose(void *p)
+{
+    surf_colorpicker *c = p;
+    surf_image_destroy(c->sq_img);   /* after the nodes: they hold these */
+    surf_image_destroy(c->strip_img);
+    free(c);
+}
+
 surf_colorpicker *surf_colorpicker_new(surf_node *parent, int16_t x, int16_t y,
                                        int16_t size)
 {
@@ -197,6 +206,7 @@ surf_colorpicker *surf_colorpicker_new(surf_node *parent, int16_t x, int16_t y,
     paint_strip(c);
     paint_square(c);
     place_marks(c);
+    surf_node_own(c->root, &c->own, c, colorpicker_dispose);
     return c;
 fail:
     surf_node_destroy(c->root);
@@ -210,10 +220,7 @@ void surf_colorpicker_destroy(surf_colorpicker *c)
 {
     if (!c)
         return;
-    surf_node_destroy(c->root);      /* nodes first: they hold the images */
-    surf_image_destroy(c->sq_img);
-    surf_image_destroy(c->strip_img);
-    free(c);
+    surf_node_destroy(c->root);   /* ...and c goes with it */
 }
 
 surf_node *surf_colorpicker_node(surf_colorpicker *c) { return c ? c->root : NULL; }

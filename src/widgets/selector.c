@@ -14,13 +14,14 @@
  */
 #include <stdlib.h>
 
-#include "surfer.h"
+#include "surf_internal.h"
 #include "widget_touch.h"
 
 #define SEL_DRAG_RANGE 160   /* px of drag for the full sweep */
 #define TAP_SLOP       6     /* px; more travel than this is a drag */
 
 struct surf_selector {
+    surf_owned   own;   /* freed with the root node */
     surf_image     img;   /* our own tint over shared pixels; see knob.c */
     surf_node    *root, *strip;
     int16_t       fw, fh, frames;
@@ -114,6 +115,7 @@ surf_selector *surf_selector_new(surf_node *parent, int16_t x, int16_t y,
     surf_node_set_on_touch(s->root, sel_touch, s);
     surf_node_set_gesture_grab(s->root, true);  /* never a scroll */
     surf_node_add(parent, s->root);
+    surf_node_own(s->root, &s->own, s, free);
     return s;
 }
 
@@ -121,8 +123,7 @@ void surf_selector_destroy(surf_selector *s)
 {
     if (!s)
         return;
-    surf_node_destroy(s->root);
-    free(s);
+    surf_node_destroy(s->root);   /* ...and s goes with it */
 }
 
 surf_node *surf_selector_node(surf_selector *s) { return s ? s->root : NULL; }

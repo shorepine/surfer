@@ -8,7 +8,7 @@
 #endif
 #include <stdlib.h>
 
-#include "surfer.h"
+#include "surf_internal.h"
 #include "widget_touch.h"
 
 /* Pixels of vertical drag for a full value sweep. */
@@ -20,6 +20,7 @@
 #define KNOB_DEFAULT_COLOR SURF_RGB(150, 154, 168)
 
 struct surf_knob {
+    surf_owned   own;   /* freed with the root node */
     surf_image     img;   /* our own tint over the style's shared pixels */
     surf_node     *root, *strip;
     int16_t        fw, fh, frames;
@@ -168,6 +169,7 @@ surf_knob *surf_knob_new(surf_node *parent, int16_t x, int16_t y,
     surf_node_set_on_touch(k->root, knob_touch, k);
     surf_node_set_gesture_grab(k->root, true);  /* a knob drag is never a scroll */
     surf_node_add(parent, k->root);
+    surf_node_own(k->root, &k->own, k, free);
     return k;
 }
 
@@ -175,8 +177,7 @@ void surf_knob_destroy(surf_knob *k)
 {
     if (!k)
         return;
-    surf_node_destroy(k->root);   /* holds &k->img: order matters */
-    free(k);
+    surf_node_destroy(k->root);   /* ...and k goes with it */
 }
 
 surf_node *surf_knob_node(surf_knob *k) { return k ? k->root : NULL; }

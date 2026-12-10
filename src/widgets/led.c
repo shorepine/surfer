@@ -13,9 +13,10 @@
  */
 #include <stdlib.h>
 
-#include "surfer.h"
+#include "surf_internal.h"
 
 struct surf_led {
+    surf_owned   own;   /* freed with the root node */
     surf_node  *strip;
     surf_image  img;      /* our own tint over the style's shared pixels */
     int16_t     frames;
@@ -45,6 +46,7 @@ surf_led *surf_led_new(surf_node *parent, int16_t x, int16_t y,
         return NULL;
     }
     surf_node_add(parent, l->strip);
+    surf_node_own(l->strip, &l->own, l, free);
     return l;
 }
 
@@ -52,8 +54,7 @@ void surf_led_destroy(surf_led *l)
 {
     if (!l)
         return;
-    surf_node_destroy(l->strip);       /* the node holds &l->img: order matters */
-    free(l);
+    surf_node_destroy(l->strip);   /* ...and l goes with it */
 }
 
 surf_node *surf_led_node(surf_led *l) { return l ? l->strip : NULL; }

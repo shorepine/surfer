@@ -38,6 +38,41 @@ int surf_node_index(const surf_node *n)
     return (i >= 0 && i < surf_g.pool_cap) ? (int)i : -1;
 }
 
+static surf_owned *g_owned;   /* attached to a live node */
+static surf_owned *g_dead;    /* node gone, waiting for the next tick */
+
+void surf_node_own(surf_node *n, surf_owned *o, void *obj,
+                   void (*dispose)(void *obj))
+{
+    n->flags |= SURF_NF_OWNS;
+    *o = (surf_owned){g_owned, n, obj, dispose};
+    g_owned = o;
+}
+
+static void owned_drop(const surf_node *n)
+{
+    surf_owned **pp = &g_owned;
+    while (*pp) {
+        surf_owned *o = *pp;
+        if (o->node == n) {
+            *pp = o->next;
+            o->next = g_dead;
+            g_dead = o;
+        } else {
+            pp = &o->next;
+        }
+    }
+}
+
+static void owned_flush(void)
+{
+    while (g_dead) {
+        surf_owned *o = g_dead;   /* it lives inside what is freed */
+        g_dead = o->next;
+        o->dispose(o->obj);
+    }
+}
+
 static void node_free(surf_node *n)
 {
     /* Only real destroys. surf_init threads the whole pool onto the free
@@ -74,6 +109,10 @@ static void node_free(surf_node *n)
      * cost one comparison each rather than a table scan. */
     if (surf_g.ntweens > 0)
         surf_tween_drop(n, -1);
+    if (n->flags & SURF_NF_OWNS) {
+        owned_drop(n);
+        n->flags = 0;
+    }
     n->type = SURF_NODE_FREE;
     n->next = surf_g.free_list;
     surf_g.free_list = n;
@@ -125,6 +164,19 @@ bool surf_init(const surf_hal *hal, int16_t w, int16_t h, const surf_config *cfg
 
 void surf_deinit(void)
 {
+    /* Every widget goes too. With the binding's callback unhooked: an
+     * open dropdown frees its popup's nodes here, and after a soft reset
+     * the wrappers that callback would visit are already gone. */
+    surf_node_freed_fn cb = g_freed_cb;
+    g_freed_cb = NULL;
+    while (g_owned) {
+        surf_owned *o = g_owned;
+        g_owned = o->next;
+        o->next = g_dead;
+        g_dead = o;
+    }
+    owned_flush();
+    g_freed_cb = cb;
     /* the ink table keys on image POINTERS, and a soft reset frees
      * images whose addresses malloc will hand out again — a stale entry
      * would then answer for a picture it has never seen */
@@ -144,6 +196,7 @@ void surf_tick(void)
 {
     if (!surf_g.hal)
         return;
+    owned_flush();   /* widgets destroyed since the last tick */
     surf_touch t;
     while (surf_g.hal->poll_touch(&t))
         surf_input_dispatch(&t);

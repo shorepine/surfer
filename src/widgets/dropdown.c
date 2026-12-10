@@ -16,13 +16,14 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "surfer.h"
+#include "surf_internal.h"
 
 #define PAD 6
 #define TAP_PX 6
 #define EDGE 2   /* keep off the very edge of the screen */
 
 struct surf_dropdown {
+    surf_owned   own;   /* freed with the root node */
     surf_dropdown_style style;
     surf_node   *root, *label, *arrow;
     surf_node   *popup, *scrim, *rows, *hi;
@@ -173,6 +174,17 @@ static void box_touch(surf_node *n, const surf_touch *t, void *user)
         open_popup(d);
 }
 
+static void dropdown_dispose(void *p)
+{
+    surf_dropdown *d = p;
+    d->arrow = NULL;   /* went with the root; the popup did not */
+    close_popup(d);
+    for (int32_t i = 0; i < d->nitems; i++)
+        free(d->items[i]);
+    free(d->items);
+    free(d);
+}
+
 surf_dropdown *surf_dropdown_new(surf_node *parent, int16_t x, int16_t y, int16_t w,
                                  const surf_dropdown_style *style,
                                  const char *const *items, int32_t nitems)
@@ -218,6 +230,7 @@ surf_dropdown *surf_dropdown_new(surf_node *parent, int16_t x, int16_t y, int16_
     }
     surf_node_set_on_touch(d->root, box_touch, d);
     surf_node_add(parent, d->root);
+    surf_node_own(d->root, &d->own, d, dropdown_dispose);
     return d;
 }
 
@@ -226,11 +239,7 @@ void surf_dropdown_destroy(surf_dropdown *d)
     if (!d)
         return;
     close_popup(d);
-    surf_node_destroy(d->root);  /* box/label/arrow go with the subtree */
-    for (int32_t i = 0; i < d->nitems; i++)
-        free(d->items[i]);
-    free(d->items);
-    free(d);
+    surf_node_destroy(d->root);   /* ...and d goes with it */
 }
 
 surf_node *surf_dropdown_node(surf_dropdown *d) { return d ? d->root : NULL; }

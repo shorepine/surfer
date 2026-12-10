@@ -484,8 +484,66 @@ static void test_wheel_queue(void)
     OK(n > 0 && n < 200);
 }
 
+/* ---- a widget's struct goes with its node ---- */
+
+static int disposed;
+static void count_dispose(void *p) { (void)p; disposed++; }
+
+static surf_node *doomed;
+static void kill_parent_cb(int32_t v, void *user)
+{
+    (void)v;
+    (void)user;
+    surf_node_destroy(doomed);
+}
+
+static void test_owned(void)
+{
+    fresh(200, 200, 64);
+    /* destroying the PARENT is what closing a screen does */
+    doomed = surf_group_new(0, 0);
+    surf_node_add(surf_screen(), doomed);
+    surf_node *n = surf_group_new(0, 0);
+    surf_node_add(doomed, n);
+    surf_owned o;
+    disposed = 0;
+    surf_node_own(n, &o, NULL, count_dispose);
+    surf_tick();
+    OK(disposed == 0);
+    surf_node_destroy(doomed);
+    OK(disposed == 0);          /* its own callback may be running */
+    surf_tick();
+    OK(disposed == 1);
+
+    /* a slot reused by a plain node owns nothing */
+    n = surf_group_new(0, 0);
+    surf_node_destroy(n);
+    surf_tick();
+    OK(disposed == 1);
+
+    /* ...and deinit takes whatever is left */
+    n = surf_group_new(0, 0);
+    surf_node_add(surf_screen(), n);
+    surf_node_own(n, &o, NULL, count_dispose);
+    surf_deinit();
+    OK(disposed == 2);
+
+    /* a widget whose callback closes the screen it is on: what this
+     * checks is that ASan stays quiet */
+    fresh(200, 200, 64);
+    doomed = surf_group_new(0, 0);
+    surf_node_add(surf_screen(), doomed);
+    surf_checkbox_style st = {.strip = &op_img, .frame_w = 20, .frame_h = 20};
+    surf_checkbox *c = surf_checkbox_new(doomed, 10, 10, &st);
+    surf_checkbox_on_change(c, kill_parent_cb, NULL);
+    drag(20, 20, 20, 20, 1);
+    OK(surf_hit_test(20, 20) == NULL);
+    surf_tick();
+}
+
 void run_scroll_tests(void)
 {
+    test_owned();
     test_wheel_queue();
     test_scroll_compose_hit();
     test_scroll_drag_steal();

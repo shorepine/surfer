@@ -22,9 +22,10 @@
  */
 #include <stdlib.h>
 
-#include "surfer.h"
+#include "surf_internal.h"
 
 struct surf_radio {
+    surf_owned   own;   /* freed with the root node */
     surf_node  *root;
     surf_node **strip;     /* per option: the two-frame indicator */
     surf_node **label;
@@ -79,6 +80,16 @@ static void radio_touch(surf_node *n, const surf_touch *t, void *user)
         radio_set(r, hit, true);
 }
 
+static void radio_dispose(void *p)
+{
+    surf_radio *r = p;
+    free(r->strip);
+    free(r->label);
+    free(r->at);
+    free(r->extent);
+    free(r);
+}
+
 surf_radio *surf_radio_new(surf_node *parent, int16_t x, int16_t y,
                            const surf_radio_style *style,
                            const char *const *labels, int32_t count,
@@ -99,7 +110,8 @@ surf_radio *surf_radio_new(surf_node *parent, int16_t x, int16_t y,
     r->extent = calloc((size_t)count, sizeof *r->extent);
     r->root = surf_group_new(x, y);
     if (!r->strip || !r->label || !r->at || !r->extent || !r->root) {
-        surf_radio_destroy(r);
+        surf_node_destroy(r->root);
+        radio_dispose(r);
         return NULL;
     }
     int16_t gap = style->gap > 0 ? style->gap : 8;
@@ -111,7 +123,8 @@ surf_radio *surf_radio_new(surf_node *parent, int16_t x, int16_t y,
         r->label[i] = surf_text_new(style->font, lab, 0, 0,
                                     style->text_color);
         if (!r->strip[i] || !r->label[i]) {
-            surf_radio_destroy(r);
+            surf_node_destroy(r->root);
+            radio_dispose(r);
             return NULL;
         }
         surf_point ls = surf_node_size(r->label[i]);
@@ -151,6 +164,7 @@ surf_radio *surf_radio_new(surf_node *parent, int16_t x, int16_t y,
     radio_apply(r);
     surf_node_set_on_touch(r->root, radio_touch, r);
     surf_node_add(parent, r->root);
+    surf_node_own(r->root, &r->own, r, radio_dispose);
     return r;
 }
 
@@ -158,12 +172,7 @@ void surf_radio_destroy(surf_radio *r)
 {
     if (!r)
         return;
-    surf_node_destroy(r->root);
-    free(r->strip);
-    free(r->label);
-    free(r->at);
-    free(r->extent);
-    free(r);
+    surf_node_destroy(r->root);   /* ...and r goes with it */
 }
 
 surf_node *surf_radio_node(surf_radio *r) { return r ? r->root : NULL; }

@@ -3,13 +3,14 @@
  * the finger (DESIGN.md §2.6). */
 #include <stdlib.h>
 
-#include "surfer.h"
+#include "surf_internal.h"
 #include "widget_touch.h"
 
 /* The house grey for a cap with no colour of its own. */
 #define CAP_DEFAULT_COLOR SURF_RGB(178, 182, 194)
 
 struct surf_slider {
+    surf_owned   own;   /* freed with the root node */
     surf_image     cap_img;  /* our own tint over the style's pixels */
     surf_node     *root, *track, *cap;
     int16_t        w, h, cap_w, cap_h;
@@ -151,6 +152,7 @@ surf_slider *surf_slider_new(surf_node *parent, int16_t x, int16_t y,
     surf_node_set_gesture_grab(s->root, true);  /* a slider drag is never a scroll */
     slider_apply(s);
     surf_node_add(parent, s->root);
+    surf_node_own(s->root, &s->own, s, free);
     return s;
 }
 
@@ -158,8 +160,7 @@ void surf_slider_destroy(surf_slider *s)
 {
     if (!s)
         return;
-    surf_node_destroy(s->root);
-    free(s);
+    surf_node_destroy(s->root);   /* ...and s goes with it */
 }
 
 surf_node *surf_slider_node(surf_slider *s) { return s ? s->root : NULL; }

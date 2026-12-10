@@ -39,9 +39,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#include "surfer.h"
+#include "surf_internal.h"
 
 struct surf_tabs {
+    surf_owned   own;   /* freed with the root node */
     surf_node  *root;      /* the whole thing: strip + pages */
     surf_node  *strip;     /* the tabs */
     surf_image *ons, *offs; /* PER TAB: our own tints over shared pixels
@@ -129,6 +130,19 @@ static void tabs_touch(surf_node *n, const surf_touch *tch, void *user)
     }
 }
 
+static void tabs_dispose(void *p)
+{
+    surf_tabs *t = p;
+    free(t->up);
+    free(t->down);
+    free(t->label);
+    free(t->label_on);
+    free(t->page);
+    free(t->ons);
+    free(t->offs);
+    free(t);
+}
+
 surf_tabs *surf_tabs_new(surf_node *parent, int16_t x, int16_t y,
                          int16_t w, int16_t h, int16_t tab_h,
                          const surf_tabs_style *style,
@@ -158,7 +172,8 @@ surf_tabs *surf_tabs_new(surf_node *parent, int16_t x, int16_t y,
     t->strip = surf_group_new(0, 0);
     if (!t->up || !t->down || !t->label || !t->label_on || !t->page ||
         !t->ons || !t->offs || !t->root || !t->strip) {
-        surf_tabs_destroy(t);
+        surf_node_destroy(t->root);
+        tabs_dispose(t);
         return NULL;
     }
     /* the strip is what the handler hangs on, so it needs a size — a
@@ -194,7 +209,8 @@ surf_tabs *surf_tabs_new(surf_node *parent, int16_t x, int16_t y,
         t->page[i] = surf_group_new(0, tab_h);
         if (!t->up[i] || !t->down[i] || !t->label[i] || !t->label_on[i] ||
             !t->page[i]) {
-            surf_tabs_destroy(t);
+            surf_node_destroy(t->root);
+            tabs_dispose(t);
             return NULL;
         }
         surf_group_set_clip(t->page[i], w, (int16_t)(h - tab_h));
@@ -215,6 +231,7 @@ surf_tabs *surf_tabs_new(surf_node *parent, int16_t x, int16_t y,
     tabs_show(t);
     surf_node_set_on_touch(t->strip, tabs_touch, t);
     surf_node_add(parent, t->root);
+    surf_node_own(t->root, &t->own, t, tabs_dispose);
     return t;
 }
 
@@ -222,18 +239,7 @@ void surf_tabs_destroy(surf_tabs *t)
 {
     if (!t)
         return;
-    /* the root owns every node made above — the faces, the legends and
-     * the pages are all descendants of it, and whatever the caller put
-     * in a page goes with the page */
-    surf_node_destroy(t->root);
-    free(t->up);
-    free(t->down);
-    free(t->label);
-    free(t->label_on);
-    free(t->page);
-    free(t->ons);
-    free(t->offs);
-    free(t);
+    surf_node_destroy(t->root);   /* ...and t goes with it */
 }
 
 surf_node *surf_tabs_node(surf_tabs *t) { return t ? t->root : NULL; }

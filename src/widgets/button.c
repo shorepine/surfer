@@ -4,9 +4,10 @@
  * win over (like checkbox). */
 #include <stdlib.h>
 
-#include "surfer.h"
+#include "surf_internal.h"
 
 struct surf_button {
+    surf_owned   own;   /* freed with the root node */
     surf_node   *root, *up, *down, *label;
     int16_t      w, h;
     surf_change_cb cb;
@@ -79,6 +80,7 @@ surf_button *surf_button_new(surf_node *parent, int16_t x, int16_t y,
     surf_node_add(b->root, b->label);
     surf_node_set_on_touch(b->root, button_touch, b);
     surf_node_add(parent, b->root);
+    surf_node_own(b->root, &b->own, b, free);
     return b;
 }
 
@@ -86,8 +88,7 @@ void surf_button_destroy(surf_button *b)
 {
     if (!b)
         return;
-    surf_node_destroy(b->root);
-    free(b);
+    surf_node_destroy(b->root);   /* ...and b goes with it */
 }
 
 surf_node *surf_button_node(surf_button *b) { return b ? b->root : NULL; }

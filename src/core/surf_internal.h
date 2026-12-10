@@ -49,11 +49,31 @@ enum {
     SURF_NF_CLIP   = 1u << 1,
     SURF_NF_FOCUS  = 1u << 2,  /* textinput: draw the caret */
     SURF_NF_GRAB   = 1u << 3,  /* scrollview may not steal my gestures */
+    SURF_NF_OWNS   = 1u << 4,  /* a widget's struct goes when I do */
 };
 
 enum {
     SURF_TF_ELLIPSIS = 1u << 0,
 };
+
+/* A WIDGET'S STRUCT DIES WITH ITS NODE. A widget is a calloc'd struct
+ * hung off a root node, and what destroys one in practice is its
+ * PARENT -- a screen closing, a group torn down -- which frees nodes
+ * and used to leave every struct in it behind. Each widget embeds one
+ * of these and hands it over when it is built.
+ *
+ * Not freed on the spot: the destroy may be running inside that very
+ * widget's callback, which still has the struct in its hands on the way
+ * out. It waits for the next surf_tick (or deinit). */
+typedef struct surf_owned {
+    struct surf_owned *next;
+    surf_node         *node;
+    void              *obj;
+    void             (*dispose)(void *obj);
+} surf_owned;
+
+void surf_node_own(surf_node *n, surf_owned *o, void *obj,
+                   void (*dispose)(void *obj));
 
 struct surf_node {
     uint8_t    type;

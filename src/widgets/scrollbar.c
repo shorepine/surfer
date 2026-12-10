@@ -13,10 +13,11 @@
  */
 #include <stdlib.h>
 
-#include "surfer.h"
+#include "surf_internal.h"
 #include "widget_touch.h"
 
 struct surf_scrollbar {
+    surf_owned   own;   /* freed with the root node */
     surf_node     *root, *track, *thumb;
     int16_t        len, thick;     /* along and across the axis */
     bool           vertical;
@@ -165,6 +166,7 @@ surf_scrollbar *surf_scrollbar_new(surf_node *parent, int16_t x, int16_t y,
     surf_node_set_gesture_grab(s->root, true);
     surf_node_set_hidden(s->root, true);      /* nothing to scroll yet */
     surf_node_add(parent, s->root);
+    surf_node_own(s->root, &s->own, s, free);
     return s;
 }
 
@@ -172,8 +174,7 @@ void surf_scrollbar_destroy(surf_scrollbar *s)
 {
     if (!s)
         return;
-    surf_node_destroy(s->root);
-    free(s);
+    surf_node_destroy(s->root);   /* ...and s goes with it */
 }
 
 surf_node *surf_scrollbar_node(surf_scrollbar *s) { return s ? s->root : NULL; }
