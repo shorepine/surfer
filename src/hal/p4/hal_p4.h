@@ -81,6 +81,9 @@ extern uint32_t surf_hal_p4_ppa_timeouts;
 extern uint32_t surf_hal_p4_ppa_errors;
 extern uint32_t surf_hal_p4_ppa_skipped;
 extern bool     surf_hal_p4_ppa_dead;
+extern uint32_t surf_hal_p4_ppa_late;
+extern uint32_t surf_hal_p4_sw_blends;
+extern uint32_t surf_hal_p4_ppa_late_max_ms;
 
 /* Post-mortem for the latch: the last op submitted before the timeout
  * (see the array's layout note in hal_p4.c). last_op is live; wedge_op

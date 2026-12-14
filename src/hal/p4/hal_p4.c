@@ -138,6 +138,11 @@ static struct {
  * happened. That is the whole point — not to fix a wedge, but to turn a
  * dead board into a frozen picture you can ask questions of. */
 #define PPA_TIMEOUT_MS 200
+#define PPA_LATE_MS    2000
+
+uint32_t surf_hal_p4_sw_blends;        /* blends drawn by the CPU */
+uint32_t surf_hal_p4_ppa_late;          /* timed out, then finished */
+uint32_t surf_hal_p4_ppa_late_max_ms;   /* ...the longest of those */
 
 uint32_t surf_hal_p4_ppa_timeouts;
 uint32_t surf_hal_p4_ppa_errors;
@@ -201,9 +206,26 @@ static void ppa_end(esp_err_t submitted)
     if (xSemaphoreTake(S.ppa_sem, pdMS_TO_TICKS(PPA_TIMEOUT_MS)) == pdTRUE)
         return;
     surf_hal_p4_ppa_timeouts++;
-    surf_hal_p4_ppa_dead = true;
     memcpy(surf_hal_p4_wedge_op, surf_hal_p4_last_op,
            sizeof(surf_hal_p4_wedge_op));
+    /* DEAD, OR ONLY LATE? Wait on past the timeout and count which it
+     * was: a late op carries on, only one that never finishes latches.
+     * Measured on the ELECROW_V1, 2026-12-14: the wedges are DEAD -- a
+     * small glyph blend that had not finished 2.2 s on, and a second
+     * op queued behind it never ran either. Not IDF's cross-core
+     * submit race (espressif/esp-idf#19047): our done callback runs
+     * after the driver has marked the engine idle, so we cannot hit
+     * it. The engine itself stops. */
+    int64_t t0 = esp_timer_get_time();
+    if (xSemaphoreTake(S.ppa_sem, pdMS_TO_TICKS(PPA_LATE_MS)) == pdTRUE) {
+        uint32_t ms = PPA_TIMEOUT_MS +
+                      (uint32_t)((esp_timer_get_time() - t0) / 1000);
+        surf_hal_p4_ppa_late++;
+        if (ms > surf_hal_p4_ppa_late_max_ms)
+            surf_hal_p4_ppa_late_max_ms = ms;
+        return;
+    }
+    surf_hal_p4_ppa_dead = true;
 }
 
 static void ppa_fill_sync(const ppa_fill_oper_config_t *op)
@@ -495,8 +517,23 @@ static void sw_strip(int mode, const surf_image *src, surf_rect sr,
 static void h_blend_even(const surf_image *src, surf_rect sr, surf_point dst,
                          uint8_t opa);
 
+/* SMALL BLENDS NEVER GO TO THE PPA. The engine STOPS on them now and
+ * then -- every hang measured on the ELECROW_V1 (2026-12-14) was a
+ * blend of a glyph-sized block from a font atlas (8x8 to 77x59), one
+ * after 41k ops, one after 236k, and an op queued behind it never ran
+ * either, so it is the engine and not IDF's queue. A block that size
+ * costs the CPU about what the PPA's ~85 us of setup costs anyway, and
+ * text is most of what gets blended. Below this many pixels, sw_strip
+ * draws it. */
+#define SW_BLEND_MAX_PX 8192
+
 static void h_blend(const surf_image *src, surf_rect sr, surf_point dst, uint8_t opa)
 {
+    if ((int32_t)sr.w * sr.h <= SW_BLEND_MAX_PX) {
+        sw_strip(2, src, sr, dst, 0, opa);
+        surf_hal_p4_sw_blends++;
+        return;
+    }
     int16_t we = sr.w & ~1, he = sr.h & ~1;
     if (we > 0 && he > 0)
         h_blend_even(src, (surf_rect){sr.x, sr.y, we, he}, dst, opa);
