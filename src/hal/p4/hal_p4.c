@@ -275,7 +275,26 @@ static void fb_writeback_rows(int32_t y, int32_t h)
     esp_cache_msync((void *)lo, hi - lo, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
 }
 
+static void sw_strip(int mode, const surf_image *src, surf_rect sr,
+                     surf_point dst, surf_color c, uint8_t opa);
+
+static void h_fill_even(surf_rect dst, surf_color c);
+
+/* An odd fill: the even part to the PPA, the edge to the CPU. */
 static void h_fill(surf_rect dst, surf_color c)
+{
+    int16_t we = dst.w & ~1, he = dst.h & ~1;
+    if (we > 0 && he > 0)
+        h_fill_even((surf_rect){dst.x, dst.y, we, he}, c);
+    if (dst.w & 1)
+        sw_strip(0, NULL, (surf_rect){0, 0, 1, dst.h},
+                 (surf_point){(int16_t)(dst.x + we), dst.y}, c, 255);
+    if ((dst.h & 1) && we > 0)
+        sw_strip(0, NULL, (surf_rect){0, 0, we, 1},
+                 (surf_point){dst.x, (int16_t)(dst.y + he)}, c, 255);
+}
+
+static void h_fill_even(surf_rect dst, surf_color c)
 {
     fb_writeback_rows(dst.y, dst.h);
     ppa_fill_oper_config_t op = {
@@ -340,8 +359,18 @@ static void srm_copy(const surf_image *src, surf_rect sr, void *dst_buf,
 
 static void h_blit(const surf_image *src, surf_rect sr, surf_point dst)
 {
-    fb_writeback_rows(dst.y, sr.h);
-    srm_copy(src, sr, S.fb, S.fb_bytes, S.cfg.w, S.cfg.h, dst);
+    int16_t we = sr.w & ~1, he = sr.h & ~1;
+    if (we > 0 && he > 0) {
+        fb_writeback_rows(dst.y, he);
+        srm_copy(src, (surf_rect){sr.x, sr.y, we, he}, S.fb, S.fb_bytes,
+                 S.cfg.w, S.cfg.h, dst);
+    }
+    if (sr.w & 1)
+        sw_strip(1, src, (surf_rect){(int16_t)(sr.x + we), sr.y, 1, sr.h},
+                 (surf_point){(int16_t)(dst.x + we), dst.y}, 0, 255);
+    if ((sr.h & 1) && we > 0)
+        sw_strip(1, src, (surf_rect){sr.x, (int16_t)(sr.y + he), we, 1},
+                 (surf_point){dst.x, (int16_t)(dst.y + he)}, 0, 255);
 }
 
 static int bytespp(const surf_image *img)
@@ -362,7 +391,125 @@ static ppa_blend_color_mode_t blend_cm(const surf_image *img)
     }
 }
 
+/* EVERY PPA BLOCK THE COMPOSITOR SENDS IS EVEN, AND THE ODD EDGE IS
+ * DRAWN BY THE CPU. The engine wedges on odd-width blocks (ppa_dead's
+ * story above), and surf_dirty_add's even-aligned damage turned out not
+ * to be the whole fence: a sprite or label whose own edge is odd, lying
+ * inside an even dirty rect, still hands the hal an odd block. Seen
+ * 2026-12-14 on an ELECROW_V1: a BLEND of 77x59 froze the screen
+ * mid-label, ~27k ops into a session that redrew that label every
+ * second. So the even part goes to the PPA and the last column / row --
+ * at most one of each -- is done here, per pixel, the SDL hal's
+ * arithmetic.
+ *
+ * The CPU touching the framebuffer and the source needs both sets of
+ * cache lines honest: the PPA wrote memory behind the cache, so they are
+ * written back AND invalidated before the read, and the framebuffer
+ * lines written back after the write. Written back first, so a line the
+ * CPU dirtied (a textgrid cell) is never thrown away by the invalidate.
+ * A strip is one pixel wide or one row high, so this is a few lines a
+ * row and costs nothing a frame would notice. */
+static void cache_wbinv(const void *p, size_t n)
+{
+    uintptr_t lo = (uintptr_t)p & ~(uintptr_t)(P4_ALIGN - 1);
+    uintptr_t hi = ((uintptr_t)p + n + P4_ALIGN - 1) & ~(uintptr_t)(P4_ALIGN - 1);
+    esp_cache_msync((void *)lo, hi - lo,
+                    ESP_CACHE_MSYNC_FLAG_DIR_C2M | ESP_CACHE_MSYNC_FLAG_INVALIDATE);
+}
+
+static void cache_wb(const void *p, size_t n)
+{
+    uintptr_t lo = (uintptr_t)p & ~(uintptr_t)(P4_ALIGN - 1);
+    uintptr_t hi = ((uintptr_t)p + n + P4_ALIGN - 1) & ~(uintptr_t)(P4_ALIGN - 1);
+    esp_cache_msync((void *)lo, hi - lo, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
+}
+
+static inline uint16_t sw_blend_px(uint16_t dst, uint32_t src, uint32_t a)
+{
+    if (a == 0)
+        return dst;
+    uint32_t sr = (src >> 16) & 0xff, sg = (src >> 8) & 0xff, sb = src & 0xff;
+    uint32_t dr = (uint32_t)((dst >> 8) & 0xf8) | (dst >> 13);
+    uint32_t dg = (uint32_t)((dst >> 3) & 0xfc) | ((dst >> 9) & 0x03);
+    uint32_t db = (uint32_t)((dst << 3) & 0xf8) | ((dst >> 2) & 0x07);
+    uint32_t r = (sr * a + dr * (255 - a) + 127) / 255;
+    uint32_t g = (sg * a + dg * (255 - a) + 127) / 255;
+    uint32_t b = (sb * a + db * (255 - a) + 127) / 255;
+    return (uint16_t)(((r & 0xf8) << 8) | ((g & 0xfc) << 3) | (b >> 3));
+}
+
+static inline uint32_t rgb565_to_888(uint16_t c)
+{
+    return ((uint32_t)((c >> 8) & 0xf8) << 16) |
+           ((uint32_t)((c >> 3) & 0xfc) << 8) | (uint32_t)((c << 3) & 0xf8);
+}
+
+static inline uint16_t rgb888_to_565(uint32_t p)
+{
+    return (uint16_t)((((p >> 16) & 0xf8) << 8) | (((p >> 8) & 0xfc) << 3) |
+                      ((p & 0xff) >> 3));
+}
+
+/* mode: 0 fill (c), 1 copy (src, alpha ignored), 2 blend (src, opa) */
+static void sw_strip(int mode, const surf_image *src, surf_rect sr,
+                     surf_point dst, surf_color c, uint8_t opa)
+{
+    if (sr.w <= 0 || sr.h <= 0)
+        return;
+    int bpp = src ? bytespp(src) : 2;
+    uint32_t tint = src ? rgb565_to_888(src->tint) : 0;
+    for (int y = 0; y < sr.h; y++) {
+        uint16_t *d = (uint16_t *)S.fb + (int32_t)(dst.y + y) * S.cfg.w + dst.x;
+        const uint8_t *s = NULL;
+        cache_wbinv(d, (size_t)sr.w * 2);
+        if (src) {
+            s = (const uint8_t *)src->pixels + (int32_t)(sr.y + y) * src->stride +
+                (int32_t)sr.x * bpp;
+            cache_wbinv(s, (size_t)sr.w * bpp);
+        }
+        for (int x = 0; x < sr.w; x++) {
+            if (mode == 0) {
+                d[x] = c;
+                continue;
+            }
+            uint32_t p, a;
+            if (src->format == SURF_FMT_A8) {
+                p = tint;
+                a = s[x];
+            } else if (src->format == SURF_FMT_ARGB8888) {
+                p = ((const uint32_t *)s)[x];
+                a = p >> 24;
+            } else {
+                p = rgb565_to_888(((const uint16_t *)s)[x]);
+                a = 255;
+            }
+            if (mode == 1)
+                d[x] = rgb888_to_565(p);
+            else
+                d[x] = sw_blend_px(d[x], p, a * opa / 255);
+        }
+        cache_wb(d, (size_t)sr.w * 2);
+    }
+}
+
+static void h_blend_even(const surf_image *src, surf_rect sr, surf_point dst,
+                         uint8_t opa);
+
 static void h_blend(const surf_image *src, surf_rect sr, surf_point dst, uint8_t opa)
+{
+    int16_t we = sr.w & ~1, he = sr.h & ~1;
+    if (we > 0 && he > 0)
+        h_blend_even(src, (surf_rect){sr.x, sr.y, we, he}, dst, opa);
+    if (sr.w & 1)
+        sw_strip(2, src, (surf_rect){(int16_t)(sr.x + we), sr.y, 1, sr.h},
+                 (surf_point){(int16_t)(dst.x + we), dst.y}, 0, opa);
+    if ((sr.h & 1) && we > 0)
+        sw_strip(2, src, (surf_rect){sr.x, (int16_t)(sr.y + he), we, 1},
+                 (surf_point){dst.x, (int16_t)(dst.y + he)}, 0, opa);
+}
+
+static void h_blend_even(const surf_image *src, surf_rect sr, surf_point dst,
+                         uint8_t opa)
 {
     ppa_blend_oper_config_t op = {
         .in_bg = {
@@ -438,8 +585,11 @@ static void h_xform_blend(const surf_image *src, surf_rect sr, surf_rect dst_r,
     if (opa == 0)
         return;
     int bpp = bytespp(src);
-    int32_t stride = ((int32_t)dst_r.w * bpp + P4_ALIGN - 1) & ~(P4_ALIGN - 1);
-    size_t need = (size_t)stride * dst_r.h;
+    /* +1 each way, rounded to even: the clear below is an even block
+     * (the odd-block wedge, above), so the scratch has room for it */
+    int32_t ew = (dst_r.w + 1) & ~1, eh = (dst_r.h + 1) & ~1;
+    int32_t stride = ((int32_t)ew * bpp + P4_ALIGN - 1) & ~(P4_ALIGN - 1);
+    size_t need = (size_t)stride * eh;
     if (need > S_xform.bytes) {
         if (S_xform.buf)
             h_free_image(S_xform.buf);
@@ -460,15 +610,15 @@ static void h_xform_blend(const surf_image *src, surf_rect sr, surf_rect dst_r,
             .buffer = S_xform.buf,
             .buffer_size = S_xform.bytes,
             .pic_w = (uint32_t)(stride / bpp),
-            .pic_h = (uint32_t)dst_r.h,
+            .pic_h = (uint32_t)eh,
             .block_offset_x = 0,
             .block_offset_y = 0,
             .fill_cm = src->format == SURF_FMT_ARGB8888
                            ? PPA_FILL_COLOR_MODE_ARGB8888
                            : PPA_FILL_COLOR_MODE_RGB565,
         },
-        .fill_block_w = (uint32_t)dst_r.w,
-        .fill_block_h = (uint32_t)dst_r.h,
+        .fill_block_w = (uint32_t)ew,
+        .fill_block_h = (uint32_t)eh,
         .fill_argb_color = {.val = 0},
         .mode = PPA_TRANS_MODE_NON_BLOCKING,
     };

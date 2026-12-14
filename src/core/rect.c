@@ -58,11 +58,14 @@ void surf_dirty_add(surf_dirty *d, surf_rect r)
      * (ppa_dead's whole story, hal_p4.c). Measured on a P4X rev 3.2:
      * a sprite moving 3px a frame (odd-width damage every frame) kills
      * the engine inside a dozen ops; the same sprite at 2px a frame
-     * runs forever. The dirty rect is the one place every block the
-     * compositor hands the PPA descends from, and GROWING a damage
-     * rect is always correct — everything intersecting it repaints —
-     * where aligning individual ops in the hal would paint 1px stripes
-     * of background over sprites that are not repainting this frame.
+     * runs forever. GROWING a damage rect is always correct --
+     * everything intersecting it repaints -- so this costs nothing.
+     * It is NOT the whole fence, though: a node whose own edge is odd,
+     * inside an even dirty rect, still hands the hal an odd block (a
+     * label's glyph, 13 px wide, wedged it 2026-12-14). The P4 hal is
+     * where the rest is done: it sends the PPA the even part of every
+     * block and draws the odd last column / row on the CPU (hal_p4.c,
+     * sw_strip).
      * Evenness survives the clip below because every screen here has
      * even dimensions and the clip starts at 0. Costs at most one
      * extra pixel column and row per rect. */
