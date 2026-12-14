@@ -578,16 +578,102 @@ static struct {
 static void *h_alloc_image(size_t bytes);
 static void h_free_image(void *p);
 
+/* THE SRM HALF OF A TRANSFORMED SPRITE IS EVEN TOO. Its input block is
+ * the sprite's source rect and its output the scaled footprint, and
+ * either can be odd -- the wedge the rest of this file fences off. So:
+ *
+ * - an odd SOURCE is copied, by the CPU, into an even buffer with its
+ *   edge column / row duplicated (S_pad). The copy is the size of the
+ *   source rect, only made when that is odd, and most art is not.
+ * - the OUTPUT block is rounded up to even, with the scale chosen so
+ *   the real source still covers the sprite's footprint.
+ *
+ * Both spares land past the footprint, where the final blend crops
+ * them: the duplicate goes on whichever side of the source the rotation
+ * and mirror carry to the scratch's right / bottom. The PPA mirrors the
+ * source, then turns it rot quarter turns counter-clockwise (the SDL
+ * hal's model), so the source side that ends up on the right is:
+ *   rot 0: right    rot 1: bottom    rot 2: left    rot 3: top
+ * and the one that ends up at the bottom:
+ *   rot 0: bottom   rot 1: left      rot 2: top     rot 3: right
+ * each flipped by the mirror on its own axis. */
+static struct {
+    void  *buf;
+    size_t bytes;
+} S_pad;
+
 static void h_xform_blend(const surf_image *src, surf_rect sr, surf_rect dst_r,
                           surf_rect vis, uint8_t rot, uint8_t mirror,
                           uint8_t opa)
 {
-    if (opa == 0)
+    if (opa == 0 || sr.w <= 0 || sr.h <= 0)
         return;
     int bpp = bytespp(src);
-    /* +1 each way, rounded to even: the clear below is an even block
-     * (the odd-block wedge, above), so the scratch has room for it */
-    int32_t ew = (dst_r.w + 1) & ~1, eh = (dst_r.h + 1) & ~1;
+
+    /* the source, made even if it is not */
+    surf_image in = *src;
+    surf_rect isr = sr;
+    if ((sr.w | sr.h) & 1) {
+        int32_t pw = (sr.w + 1) & ~1, ph = (sr.h + 1) & ~1;
+        int32_t pstride = (pw * bpp + P4_ALIGN - 1) & ~(P4_ALIGN - 1);
+        size_t pneed = (size_t)pstride * ph;
+        if (pneed > S_pad.bytes) {
+            if (S_pad.buf)
+                h_free_image(S_pad.buf);
+            S_pad.buf = h_alloc_image(pneed);
+            S_pad.bytes = S_pad.buf ? pneed : 0;
+            if (!S_pad.buf)
+                return;
+        }
+        bool mx = (mirror & 1) != 0, my = (mirror & 2) != 0;
+        /* which source sides end up past the footprint */
+        bool x_pad_right, y_pad_bottom;
+        if (rot & 1) {
+            /* source x runs down the scratch, source y across it */
+            x_pad_right = (rot == 3) != mx;      /* bottom <- right (rot 3) */
+            y_pad_bottom = (rot == 1) != my;     /* right <- bottom (rot 1) */
+        } else {
+            x_pad_right = (rot == 0) != mx;
+            y_pad_bottom = (rot == 0) != my;
+        }
+        int dx = (sr.w & 1) && !x_pad_right ? 1 : 0;   /* dup goes left */
+        int dy = (sr.h & 1) && !y_pad_bottom ? 1 : 0;  /* dup goes on top */
+        for (int32_t y = 0; y < ph; y++) {
+            int32_t sy = y - dy;
+            if (sy < 0) sy = 0;
+            if (sy >= sr.h) sy = sr.h - 1;
+            const uint8_t *s = (const uint8_t *)src->pixels +
+                               (int32_t)(sr.y + sy) * src->stride +
+                               (int32_t)sr.x * bpp;
+            cache_wbinv(s, (size_t)sr.w * bpp);
+            uint8_t *d = (uint8_t *)S_pad.buf + y * pstride;
+            memcpy(d + dx * bpp, s, (size_t)sr.w * bpp);
+            if (sr.w & 1) {
+                if (dx)
+                    memcpy(d, s, bpp);
+                else
+                    memcpy(d + sr.w * bpp, s + (sr.w - 1) * bpp, bpp);
+            }
+        }
+        cache_wb(S_pad.buf, pneed);
+        in.pixels = S_pad.buf;
+        in.w = (int16_t)pw;
+        in.h = (int16_t)ph;
+        in.stride = pstride;
+        isr = (surf_rect){0, 0, (int16_t)pw, (int16_t)ph};
+    }
+
+    /* the output, pre-rotation: the footprint scaled up to cover the
+     * padded source as well, then rounded up to even */
+    int32_t w0 = (rot & 1) ? dst_r.h : dst_r.w;
+    int32_t h0 = (rot & 1) ? dst_r.w : dst_r.h;
+    int32_t ow = (int32_t)(((int64_t)w0 * isr.w + sr.w - 1) / sr.w);
+    int32_t oh = (int32_t)(((int64_t)h0 * isr.h + sr.h - 1) / sr.h);
+    ow = (ow + 1) & ~1;
+    oh = (oh + 1) & ~1;
+    int32_t ew = (rot & 1) ? oh : ow;      /* the scratch, post-rotation */
+    int32_t eh = (rot & 1) ? ow : oh;
+
     int32_t stride = ((int32_t)ew * bpp + P4_ALIGN - 1) & ~(P4_ALIGN - 1);
     size_t need = (size_t)stride * eh;
     if (need > S_xform.bytes) {
@@ -624,32 +710,29 @@ static void h_xform_blend(const surf_image *src, surf_rect sr, surf_rect dst_r,
     };
     ppa_fill_sync(&clr);
 
-    /* footprint before rotation — SRM wants pre-rotation scale factors */
-    int32_t w0 = (rot & 1) ? dst_r.h : dst_r.w;
-    int32_t h0 = (rot & 1) ? dst_r.w : dst_r.h;
     ppa_srm_oper_config_t srm = {
         .in = {
-            .buffer = src->pixels,
-            .pic_w = (uint32_t)(src->stride / bpp),
-            .pic_h = (uint32_t)src->h,
-            .block_w = (uint32_t)sr.w,
-            .block_h = (uint32_t)sr.h,
-            .block_offset_x = (uint32_t)sr.x,
-            .block_offset_y = (uint32_t)sr.y,
+            .buffer = in.pixels,
+            .pic_w = (uint32_t)(in.stride / bpp),
+            .pic_h = (uint32_t)in.h,
+            .block_w = (uint32_t)isr.w,
+            .block_h = (uint32_t)isr.h,
+            .block_offset_x = (uint32_t)isr.x,
+            .block_offset_y = (uint32_t)isr.y,
             .srm_cm = srm_cm(src),
         },
         .out = {
             .buffer = S_xform.buf,
             .buffer_size = S_xform.bytes,
             .pic_w = (uint32_t)(stride / bpp),
-            .pic_h = (uint32_t)dst_r.h,
+            .pic_h = (uint32_t)eh,
             .block_offset_x = 0,
             .block_offset_y = 0,
             .srm_cm = srm_cm(src),
         },
         .rotation_angle = (ppa_srm_rotation_angle_t)rot,
-        .scale_x = (float)w0 / (float)sr.w,
-        .scale_y = (float)h0 / (float)sr.h,
+        .scale_x = (float)ow / (float)isr.w,
+        .scale_y = (float)oh / (float)isr.h,
         .mirror_x = (mirror & 1) != 0,
         .mirror_y = (mirror & 2) != 0,
         .mode = PPA_TRANS_MODE_NON_BLOCKING,
@@ -658,8 +741,8 @@ static void h_xform_blend(const surf_image *src, surf_rect sr, surf_rect dst_r,
 
     surf_image scratch = {
         .pixels = S_xform.buf,
-        .w = dst_r.w,
-        .h = dst_r.h,
+        .w = (int16_t)ew,
+        .h = (int16_t)eh,
         .stride = stride,
         .format = src->format,
         .opaque = src->opaque,
