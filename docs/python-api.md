@@ -99,6 +99,8 @@ n.destroy()          # detach and free the subtree
 n.damage()           # force a repaint (after you drew into its image)
 n.hits(other)        # collision, see below
 n.on_touch = fn      # fn(phase, x, y), screen coordinates; phase TOUCH_DOWN/MOVE/UP
+n.on_finger = fn     # fn(phase, x, y, id): the same event with its contact id,
+                     # for a node that follows several fingers at once
 ```
 
 `detach()` and `add()` round-trip losslessly, which is how a host swaps

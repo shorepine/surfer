@@ -152,6 +152,7 @@ typedef struct {
     mp_obj_base_t base;
     surf_node *node;
     mp_obj_t touch_cb;  /* node.on_touch: fn(phase, x, y) or None */
+    mp_obj_t finger_cb; /* node.on_finger: fn(phase, x, y, id) or None */
     mp_obj_t img_ref;   /* sprites: keeps the Image object alive */
     mp_obj_t hb_dbg;    /* hitbox debug outlines: None, or a list of
                            per-index entries [group_wrapper|None, color] --
@@ -305,6 +306,7 @@ static surfer_node_obj_t *new_node_obj_raw(surf_node *n)
     surfer_node_obj_t *o = mp_obj_malloc(surfer_node_obj_t, &surfer_node_type);
     o->node = n;
     o->touch_cb = mp_const_none;
+    o->finger_cb = mp_const_none;
     o->img_ref = mp_const_none;
     o->hb_dbg = mp_const_none;
     o->is_input = false;
@@ -1130,27 +1132,34 @@ static void node_pos_attr(surf_node *n, qstr attr, mp_obj_t *dest,
 
 /* node.on_touch = fn(phase, x, y): the primitive for building custom
  * widgets in Python (step pads, XY controls, ...). Coordinates are
- * screen-absolute; phase is TOUCH_DOWN/MOVE/UP. */
+ * screen-absolute; phase is TOUCH_DOWN/MOVE/UP.
+ * node.on_finger = fn(phase, x, y, id) is the same with the contact id,
+ * for a node that follows several fingers at once. */
 static void node_touch_tramp(surf_node *n, const surf_touch *t, void *user)
 {
     (void)n;
     surfer_node_obj_t *o = user;
-    if (o->touch_cb == mp_const_none)
-        return;
-    /* THREE arguments, not four, even though the event now carries a
-     * contact id. Adding it would break every `lambda phase, x, y:` in
-     * every host, and MicroPython gives no portable way to ask a
-     * callable how many arguments it takes — so the id would have to be
-     * mandatory for everyone. The C widgets are where multitouch pays
-     * (three fingers, three faders, all in dispatch), and Python code
-     * that genuinely wants per-finger data has surfer.touches(), which
-     * reports every contact with its id already. */
-    mp_obj_t args[3] = {
+    /* on_touch takes THREE arguments, not four, even though the event
+     * carries a contact id. Adding it would break every
+     * `lambda phase, x, y:` in every host, and MicroPython gives no
+     * portable way to ask a callable how many arguments it takes. So
+     * the id has an attribute of its own: on_finger is the same event
+     * with the contact on the end. Dispatch already captures per
+     * contact, so a node with on_finger set hears every finger that
+     * landed on it, each from its DOWN to its UP, told apart by id.
+     *
+     * Each is read again AFTER the other has run: a handler may clear
+     * or replace either one. */
+    mp_obj_t args[4] = {
         MP_OBJ_NEW_SMALL_INT(t->phase),
         MP_OBJ_NEW_SMALL_INT(t->x),
         MP_OBJ_NEW_SMALL_INT(t->y),
+        MP_OBJ_NEW_SMALL_INT(t->id),
     };
-    mp_call_function_n_kw(o->touch_cb, 3, 0, args);
+    if (o->touch_cb != mp_const_none)
+        mp_call_function_n_kw(o->touch_cb, 3, 0, args);
+    if (o->node && o->finger_cb != mp_const_none)
+        mp_call_function_n_kw(o->finger_cb, 4, 0, args);
 }
 
 /* A tap in a text field puts the caret where the finger landed, and a
@@ -1175,7 +1184,7 @@ static void ti_touch(surf_node *n, const surf_touch *t, void *user)
                                             (int16_t)(t->y - ay)),
             t->phase == SURF_TOUCH_MOVE);
     }
-    if (o->touch_cb != mp_const_none)
+    if (o->touch_cb != mp_const_none || o->finger_cb != mp_const_none)
         node_touch_tramp(n, t, user);
 }
 
@@ -1213,6 +1222,17 @@ static void node_attr(mp_obj_t self_in, qstr attr, mp_obj_t *dest)
     }
     if (dest[0] != MP_OBJ_NULL && attr == MP_QSTR_on_touch) {
         o->touch_cb = dest[1];
+        surf_node_set_on_touch(o->node,
+                               o->is_input ? ti_touch : node_touch_tramp, o);
+        dest[0] = MP_OBJ_NULL;
+        return;
+    }
+    if (dest[0] == MP_OBJ_NULL && attr == MP_QSTR_on_finger) {
+        dest[0] = o->finger_cb;
+        return;
+    }
+    if (dest[0] != MP_OBJ_NULL && attr == MP_QSTR_on_finger) {
+        o->finger_cb = dest[1];
         surf_node_set_on_touch(o->node,
                                o->is_input ? ti_touch : node_touch_tramp, o);
         dest[0] = MP_OBJ_NULL;

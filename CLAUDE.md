@@ -1470,12 +1470,15 @@ was added: the GT911 blinks a contact out for a poll or two when a finger
 rolls or lifts, and declaring UP on the first empty read synthesised a
 phantom second tap — visible as a toggle button flipping twice.
 
-**MicroPython still gets three arguments**, `fn(phase, x, y)`. Adding the
+**`on_touch` still gets three arguments**, `fn(phase, x, y)`. Adding the
 id would break every `lambda phase, x, y:` in every host, and there is no
 portable way to ask a callable how many arguments it takes, so it would
-have to be mandatory for everyone. The C widgets are where multitouch
-pays; Python that genuinely wants per-finger data has `surfer.touches()`,
-which reports every contact with its id. `surfer._touch(x, y, phase, id)`
+have to be mandatory for everyone. So the id has an attribute of its own:
+**`node.on_finger = fn(phase, x, y, id)`** is the same event with the
+contact on the end. Dispatch already captured per contact, so nothing in
+the core changed; the binding's one trampoline calls whichever of the two
+is set (both, if both). `surfer.touches()` still reports every contact on
+the screen with its id. `surfer._touch(x, y, phase, id)`
 takes an optional contact so a test can drive three fingers.
 
 `test_multitouch` in tests/test_widgets.c is the regression: three
