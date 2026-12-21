@@ -380,6 +380,12 @@ void       surf_tick(void);  /* compose dirty rects + present */
 bool       surf_direct_begin(void);
 void      *surf_direct_fb(int32_t *stride_bytes);
 void       surf_direct_present(void);  /* show it; honours the frame lock */
+/* Fill this frame's buffer from a SMALLER RGB565 image, enlarged to the
+ * whole screen, instead of drawing it. Then surf_direct_present() as
+ * usual. On the P4 this is one pass of the hardware scaler, so a caller
+ * that draws a quarter of the pixels pays a quarter of the drawing. False
+ * when direct mode is off or the image cannot be scaled. */
+bool       surf_direct_scale(const surf_image *src);
 void       surf_direct_end(void);
 bool       surf_direct_active(void);
 /* current multitouch contacts (0 when the hal has no multi support) */

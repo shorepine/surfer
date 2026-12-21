@@ -2950,18 +2950,28 @@ static mp_obj_t mod_direct(mp_obj_t on)
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(mod_direct_obj, mod_direct);
 
-/* surfer.direct_tick() -> alive: tick()'s twin for direct mode. The
+/* surfer.direct_tick([img]) -> alive: tick()'s twin for direct mode. The
  * same pump (so keys, pads and the window's close box work exactly as
- * they do under tick), then the caller's frame is shown. */
-static mp_obj_t mod_direct_tick(void)
+ * they do under tick), then the caller's frame is shown. With an RGB565
+ * Image, that image is enlarged to fill the screen first
+ * (surf_direct_scale): the caller drew a small frame and the scaler
+ * makes the big one. */
+static mp_obj_t mod_direct_tick(size_t n_args, const mp_obj_t *args)
 {
     if (!surfer_port_pump())
         return mp_const_false;
     pad_pump_keys();
+    if (n_args > 0 && args[0] != mp_const_none) {
+        if (!mp_obj_is_type(args[0], &surfer_image_type))
+            mp_raise_TypeError(MP_ERROR_TEXT("direct_tick wants an Image"));
+        surfer_image_obj_t *s = MP_OBJ_TO_PTR(args[0]);
+        if (!surf_direct_scale(s->img))
+            mp_raise_ValueError(MP_ERROR_TEXT("direct_tick: not an RGB565 image, or direct mode is off"));
+    }
     surf_direct_present();
     return mp_const_true;
 }
-static MP_DEFINE_CONST_FUN_OBJ_0(mod_direct_tick_obj, mod_direct_tick);
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(mod_direct_tick_obj, 0, 1, mod_direct_tick);
 
 static mp_obj_t mod_keys(void)
 {

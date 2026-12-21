@@ -234,6 +234,26 @@ void *surf_direct_fb(int32_t *stride_bytes)
     return fb;
 }
 
+bool surf_direct_scale(const surf_image *src)
+{
+    int32_t stride = 0;
+    if (!surf_g.direct || !src || src->format != SURF_FMT_RGB565)
+        return false;
+    /* the frame buffer, described as an image for the one call: the
+     * scaler (the hal's, or the CPU loop) needs nothing else of it */
+    surf_image fb = {
+        .pixels = surf_g.hal->fb_ptr(&stride),
+        .w = surf_g.w, .h = surf_g.h,
+        .stride = stride,
+        .format = SURF_FMT_RGB565,
+        .opaque = true,
+    };
+    if (!fb.pixels)
+        return false;
+    surf_image_scale(&fb, src);
+    return true;
+}
+
 void surf_direct_present(void)
 {
     if (!surf_g.direct)
