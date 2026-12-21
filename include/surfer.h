@@ -102,8 +102,16 @@ surf_image *surf_image_new_fast(int16_t w, int16_t h, surf_format format);
  *
  * DOWN THEN UP IS A BLUR, and a wide one for the price of two scaled
  * blits rather than a kernel per pixel -- the cheapest blur available on
- * hardware like this by a long way. Formats must match. */
+ * hardware like this by a long way.
+ *
+ * RGB565, ARGB8888 and A8, the two images in the SAME format. An ARGB
+ * scale weights colour by alpha, so a cut-out keeps a clean edge. For
+ * anything else (A1, mismatched formats, no pixels) nothing is written
+ * and the answer is also false: ask surf_image_can_scale first when the
+ * difference matters, which is what the MicroPython binding does so
+ * that an unscalable pair raises instead of leaving `dst` empty. */
 bool surf_image_scale(surf_image *dst, const surf_image *src);
+bool surf_image_can_scale(const surf_image *dst, const surf_image *src);
 
 /* Publish CPU writes to img->pixels so the drawing path can read them.
  *

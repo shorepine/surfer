@@ -418,10 +418,34 @@ surf_image *surf_image_new_fast(int16_t w, int16_t h, surf_format format)
  * has to match what the hardware does: a nearest downscale-then-upscale
  * gives blocks, not blur, so the same code would produce two different
  * effects depending on the backend. */
+bool surf_image_can_scale(const surf_image *dst, const surf_image *src)
+{
+    if (!dst || !src || !dst->pixels || !src->pixels ||
+        dst->format != src->format ||
+        dst->w <= 0 || dst->h <= 0 || src->w <= 0 || src->h <= 0)
+        return false;
+    return src->format == SURF_FMT_RGB565 || src->format == SURF_FMT_ARGB8888 ||
+           src->format == SURF_FMT_A8;
+}
+
+/* One axis of a bilinear sample: the two source indices and the 0..256
+ * weight of the second. Pixel CENTRES map to pixel centres, so a 2:1
+ * downscale averages each pair rather than picking the left one. */
+static inline void scale_tap(int i, float step, int n, int *i0, int *i1, int *w)
+{
+    float f = ((float)i + 0.5f) * step - 0.5f;
+    int a = (int)(f < 0 ? 0 : f);
+    if (a > n - 1)
+        a = n - 1;
+    int wt = (int)((f - (float)a) * 256.0f);
+    *i0 = a;
+    *i1 = a + 1 < n ? a + 1 : n - 1;
+    *w = wt < 0 ? 0 : (wt > 256 ? 256 : wt);
+}
+
 bool surf_image_scale(surf_image *dst, const surf_image *src)
 {
-    if (!dst || !src || dst->format != src->format ||
-        dst->w <= 0 || dst->h <= 0 || src->w <= 0 || src->h <= 0)
+    if (!surf_image_can_scale(dst, src))
         return false;
     surf_ink_dirty(dst);
 
@@ -429,42 +453,71 @@ bool surf_image_scale(surf_image *dst, const surf_image *src)
         surf_g.hal->scale_image(dst, src))
         return true;
 
-    if (src->format != SURF_FMT_RGB565)
-        return false;                 /* CPU path is 565 only, for now */
-
+    /* THE CPU PATH, ONE LOOP PER FORMAT. It was RGB565 only, and for
+     * anything else it returned false having written NOTHING -- the same
+     * false it returns for "done, but not in hardware". So on a backend
+     * with no 2D engine an ARGB scale silently left the destination
+     * empty, and the caller had no way to tell: a picture with
+     * transparency simply did not appear. Every format a caller can
+     * make an image in is handled now, and surf_image_can_scale is the
+     * question for the ones that are not (A1, a mismatch). */
     const float sx = (float)src->w / (float)dst->w;
     const float sy = (float)src->h / (float)dst->h;
     for (int y = 0; y < dst->h; y++) {
-        float fy = ((float)y + 0.5f) * sy - 0.5f;
-        int y0 = (int)(fy < 0 ? 0 : fy);
-        int y1 = y0 + 1 < src->h ? y0 + 1 : src->h - 1;
-        int wy = (int)((fy - (float)y0) * 256.0f);
-        if (wy < 0) wy = 0;
-        if (wy > 256) wy = 256;
-        uint16_t *o = (uint16_t *)((uint8_t *)dst->pixels + (size_t)y * dst->stride);
-        const uint16_t *r0 = (const uint16_t *)((const uint8_t *)src->pixels +
-                                                (size_t)y0 * src->stride);
-        const uint16_t *r1 = (const uint16_t *)((const uint8_t *)src->pixels +
-                                                (size_t)y1 * src->stride);
+        int y0, y1, wy;
+        scale_tap(y, sy, src->h, &y0, &y1, &wy);
+        uint8_t *orow = (uint8_t *)dst->pixels + (size_t)y * dst->stride;
+        const uint8_t *r0 = (const uint8_t *)src->pixels + (size_t)y0 * src->stride;
+        const uint8_t *r1 = (const uint8_t *)src->pixels + (size_t)y1 * src->stride;
         for (int x = 0; x < dst->w; x++) {
-            float fx = ((float)x + 0.5f) * sx - 0.5f;
-            int x0 = (int)(fx < 0 ? 0 : fx);
-            int x1 = x0 + 1 < src->w ? x0 + 1 : src->w - 1;
-            int wx = (int)((fx - (float)x0) * 256.0f);
-            if (wx < 0) wx = 0;
-            if (wx > 256) wx = 256;
-            uint16_t a = r0[x0], b = r0[x1], c = r1[x0], d = r1[x1];
-            int ar = (a >> 11) & 31, ag = (a >> 5) & 63, ab = a & 31;
-            int br = (b >> 11) & 31, bg = (b >> 5) & 63, bb = b & 31;
-            int cr = (c >> 11) & 31, cg = (c >> 5) & 63, cb = c & 31;
-            int dr = (d >> 11) & 31, dg = (d >> 5) & 63, db = d & 31;
-            int tr = ((ar * (256 - wx) + br * wx) * (256 - wy) +
-                      (cr * (256 - wx) + dr * wx) * wy) >> 16;
-            int tg = ((ag * (256 - wx) + bg * wx) * (256 - wy) +
-                      (cg * (256 - wx) + dg * wx) * wy) >> 16;
-            int tb = ((ab * (256 - wx) + bb * wx) * (256 - wy) +
-                      (cb * (256 - wx) + db * wx) * wy) >> 16;
-            o[x] = (uint16_t)((tr << 11) | (tg << 5) | tb);
+            int x0, x1, wx;
+            scale_tap(x, sx, src->w, &x0, &x1, &wx);
+            /* the four weights, summing to 65536 */
+            const uint32_t w00 = (uint32_t)(256 - wx) * (256 - wy);
+            const uint32_t w01 = (uint32_t)wx * (256 - wy);
+            const uint32_t w10 = (uint32_t)(256 - wx) * wy;
+            const uint32_t w11 = (uint32_t)wx * wy;
+            if (src->format == SURF_FMT_RGB565) {
+                const uint16_t a = ((const uint16_t *)r0)[x0], b = ((const uint16_t *)r0)[x1];
+                const uint16_t c = ((const uint16_t *)r1)[x0], d = ((const uint16_t *)r1)[x1];
+                uint32_t tr = (((a >> 11) & 31) * w00 + ((b >> 11) & 31) * w01 +
+                               ((c >> 11) & 31) * w10 + ((d >> 11) & 31) * w11) >> 16;
+                uint32_t tg = (((a >> 5) & 63) * w00 + ((b >> 5) & 63) * w01 +
+                               ((c >> 5) & 63) * w10 + ((d >> 5) & 63) * w11) >> 16;
+                uint32_t tb = ((a & 31) * w00 + (b & 31) * w01 +
+                               (c & 31) * w10 + (d & 31) * w11) >> 16;
+                ((uint16_t *)orow)[x] = (uint16_t)((tr << 11) | (tg << 5) | tb);
+            } else if (src->format == SURF_FMT_A8) {
+                orow[x] = (uint8_t)((r0[x0] * w00 + r0[x1] * w01 +
+                                     r1[x0] * w10 + r1[x1] * w11 + 32768) >> 16);
+            } else {
+                /* ARGB8888, bytes B G R A. COLOUR IS WEIGHTED BY ALPHA:
+                 * a transparent pixel has a colour too (usually black),
+                 * and averaging it in straight drags every edge toward
+                 * it -- the dark fringe round a scaled cut-out. Each
+                 * tap's weight is its bilinear weight times its alpha,
+                 * and the result is divided back by the alpha sum. */
+                const uint8_t *p[4] = {r0 + x0 * 4, r0 + x1 * 4,
+                                       r1 + x0 * 4, r1 + x1 * 4};
+                const uint32_t w[4] = {w00, w01, w10, w11};
+                uint64_t sa = 0, sb = 0, sg = 0, sr = 0;
+                for (int k = 0; k < 4; k++) {
+                    uint64_t wa = (uint64_t)w[k] * p[k][3];
+                    sa += wa;
+                    sb += wa * p[k][0];
+                    sg += wa * p[k][1];
+                    sr += wa * p[k][2];
+                }
+                uint8_t *o = orow + x * 4;
+                if (sa == 0) {
+                    o[0] = o[1] = o[2] = o[3] = 0;
+                } else {
+                    o[0] = (uint8_t)((sb + sa / 2) / sa);
+                    o[1] = (uint8_t)((sg + sa / 2) / sa);
+                    o[2] = (uint8_t)((sr + sa / 2) / sa);
+                    o[3] = (uint8_t)((sa + 32768) >> 16);
+                }
+            }
         }
     }
     return false;                     /* it worked, but not in hardware */

@@ -2005,3 +2005,26 @@ copy not happening.
 Runs under SDL (2026-12-20). The P4 hooks compile and HAVE NOT RUN ON
 A BOARD; three buffers, unrotated only, and anything else uses the
 fallback.
+
+## image_scale: every format, and loud when it cannot
+
+`surf_image_scale`'s CPU path was RGB565 only. For ARGB it returned
+false having written nothing, the same false it returns for "done, by
+the CPU", so on a backend with no 2D engine (SDL, web) a scaled picture
+with transparency was silently empty. Found from above as a scene whose
+sprites would not draw.
+
+- **RGB565, ARGB8888 and A8 all scale on the CPU now.** One loop, the
+  bilinear weights shared.
+- **ARGB weights colour by alpha.** A transparent pixel has a colour
+  too, usually black, and a straight average drags every edge of a
+  cut-out toward it.
+- **`surf_image_can_scale` is the question**, and `surfer.image_scale`
+  asks it: mismatched formats or an A1 atlas raise ValueError where they
+  used to leave `dst` untouched. The C call still answers false for
+  those, since its return value means "the hardware did it".
+
+The P4 was not affected for ARGB within the PPA's 1/16 to 16x range,
+where the hardware takes the call; outside it, and for A8, it now gets
+the CPU path too.
+
