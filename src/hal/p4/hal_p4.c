@@ -1311,6 +1311,58 @@ static void h_present(const surf_rect *dirty, int n)
     S.fb_stamp[S.back] = S.frame_no;
 }
 
+/* DIRECT MODE (surfer.h, surf_direct_begin): the caller wrote the whole
+ * back buffer through fb_ptr. Flip to it and move on to the next buffer
+ * exactly as h_present does -- and then do NOT copy anything forward,
+ * because the caller is about to overwrite all of it. That copy is the
+ * saving: fwd_copy of a full screen is a 12 ms DMA2D job per frame.
+ *
+ * Nothing is stamped, on purpose. The buffers' ages keep growing while
+ * direct mode runs, so the first ordinary present afterwards takes
+ * h_present's "too stale" branch and brings its next buffer fully
+ * current in one copy, with no bookkeeping of ours to get wrong.
+ *
+ * Only installed for three buffers, unrotated; every other arrangement
+ * is served by present() with a full-screen rect. */
+static void h_present_direct(void)
+{
+    /* draw_bitmap writes the CPU's lines back for the whole frame before
+     * it flips, which is all the cache work a CPU-drawn frame needs */
+    esp_lcd_panel_draw_bitmap(S.cfg.panel, 0, 0, S.cfg.w, S.cfg.h,
+                              S.cfg.scan_fbs[S.back]);
+    S.cpu_wrote = false;
+    S.last_flip = (uint8_t)S.back;
+    uint8_t live = S.live;       /* snapshot: the ISR may update it under us */
+    int newest = S.back;
+    for (int i = 0; i < 3; i++) {
+        if (i != live && i != newest) {
+            S.back = i;
+            break;
+        }
+    }
+    S.fb = S.cfg.scan_fbs[S.back];
+    S.frame_no++;
+    S.scrolled = false;
+    S.shift_acc = 0;
+    S.prev_n = 0;
+    S.prev_overflow = true;      /* the prev list says nothing true now */
+}
+
+/* Back to compositing. The CPU's cache still holds lines of all three
+ * buffers from the frames it drew, clean and correct today -- and about
+ * to go stale the moment the PPA or DMA2D writes memory behind them. A
+ * later partial CPU write (one textgrid cell) would then write its whole
+ * line back with stale neighbours: h_present's INVALIDATE_BAND bug, over
+ * the whole screen. Drop them all once, here. */
+static void h_direct_end(void)
+{
+    size_t bytes = ((size_t)S.cfg.w * S.cfg.h * 2 + P4_ALIGN - 1)
+                   & ~(size_t)(P4_ALIGN - 1);
+    for (int i = 0; i < 3; i++)
+        esp_cache_msync(S.cfg.scan_fbs[i], bytes, ESP_CACHE_MSYNC_FLAG_DIR_M2C);
+    S.cpu_wrote = false;
+}
+
 static void h_wait_idle(void)
 {
     /* Nothing to wait for: every op is awaited at its own call site, so
@@ -1869,6 +1921,8 @@ const surf_hal *surf_hal_p4_init(const surf_hal_p4_cfg *cfg)
     hal_p4.band_shift = (S.nfbs == 3 && !S.rot) ? h_band_shift : NULL;
     hal_p4.wait_frame = S.nfbs == 3 ? h_wait_frame : NULL;
     hal_p4.frame_hz = S.nfbs == 3 ? h_frame_hz : NULL;
+    hal_p4.present_direct = (S.nfbs == 3 && !S.rot) ? h_present_direct : NULL;
+    hal_p4.direct_end = (S.nfbs == 3 && !S.rot) ? h_direct_end : NULL;
 
     ppa_client_config_t fill_c = {.oper_type = PPA_OPERATION_FILL};
     ppa_client_config_t srm_c = {.oper_type = PPA_OPERATION_SRM};

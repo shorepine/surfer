@@ -226,6 +226,10 @@ void surf_compose(void)
     surf_dirty *d = &surf_g.dirty;
     if (d->n == 0)
         return;
+    /* Direct mode: somebody else owns the buffer. The damage is kept --
+     * surf_direct_end adds the whole screen to it anyway. */
+    if (surf_g.direct)
+        return;
 
     for (int i = 0; i < d->n; i++) {
         surf_rect dr = d->r[i];

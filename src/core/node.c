@@ -208,6 +208,63 @@ void surf_tick(void)
         surf_g.hal->wait_frame(surf_g.frame_div);
 }
 
+/* ---- direct mode (surfer.h has the contract) ----------------------- */
+
+bool surf_direct_begin(void)
+{
+    if (!surf_g.hal || !surf_g.hal->fb_ptr)
+        return false;
+    surf_g.direct = true;
+    return true;
+}
+
+bool surf_direct_active(void)
+{
+    return surf_g.direct;
+}
+
+void *surf_direct_fb(int32_t *stride_bytes)
+{
+    int32_t stride = 0;
+    if (!surf_g.direct)
+        return NULL;
+    void *fb = surf_g.hal->fb_ptr(&stride);
+    if (stride_bytes)
+        *stride_bytes = stride;
+    return fb;
+}
+
+void surf_direct_present(void)
+{
+    if (!surf_g.direct)
+        return;
+    /* Drained and DROPPED: the backend's contact list (touch_points) is
+     * refreshed by this poll on some hals, and the node tree under a
+     * direct-mode picture must not be pressed by a finger it cannot see. */
+    surf_touch t;
+    while (surf_g.hal->poll_touch(&t)) {
+    }
+    if (surf_g.hal->present_direct) {
+        surf_g.hal->present_direct();
+    } else {
+        surf_rect full = {0, 0, surf_g.w, surf_g.h};
+        surf_g.hal->present(&full, 1);
+    }
+    if (surf_g.frame_div > 0 && surf_g.hal->wait_frame)
+        surf_g.hal->wait_frame(surf_g.frame_div);
+}
+
+void surf_direct_end(void)
+{
+    if (!surf_g.direct)
+        return;
+    surf_g.direct = false;
+    if (surf_g.hal->direct_end)
+        surf_g.hal->direct_end();
+    /* nothing on screen is the tree's any more: repaint all of it */
+    surf_dirty_add(&surf_g.dirty, (surf_rect){0, 0, surf_g.w, surf_g.h});
+}
+
 int surf_touch_points(surf_touch_pt *out, int max)
 {
     if (!surf_g.hal || !surf_g.hal->touch_points || max <= 0)

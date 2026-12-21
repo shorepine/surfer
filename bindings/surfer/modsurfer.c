@@ -2912,6 +2912,37 @@ static mp_obj_t mod_tick(void)
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(mod_tick_obj, mod_tick);
 
+/* surfer.direct(on) -> bool: direct mode on or off (surf_direct_begin /
+ * surf_direct_end; surfer.h has the contract). True when it is now on.
+ * False from direct(True) means this backend cannot, and the caller
+ * draws into an image behind a sprite instead.
+ *
+ * There is no surfer.direct_fb(): the buffer is a raw pointer that
+ * changes every frame, which is a thing for C to hold. A caller with
+ * its own C asks surf_direct_fb() there; this module only drives the
+ * frame. */
+static mp_obj_t mod_direct(mp_obj_t on)
+{
+    if (mp_obj_is_true(on))
+        return mp_obj_new_bool(surf_direct_begin());
+    surf_direct_end();
+    return mp_const_false;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(mod_direct_obj, mod_direct);
+
+/* surfer.direct_tick() -> alive: tick()'s twin for direct mode. The
+ * same pump (so keys, pads and the window's close box work exactly as
+ * they do under tick), then the caller's frame is shown. */
+static mp_obj_t mod_direct_tick(void)
+{
+    if (!surfer_port_pump())
+        return mp_const_false;
+    pad_pump_keys();
+    surf_direct_present();
+    return mp_const_true;
+}
+static MP_DEFINE_CONST_FUN_OBJ_0(mod_direct_tick_obj, mod_direct_tick);
+
 static mp_obj_t mod_keys(void)
 {
     mp_obj_t list = mp_obj_new_list(0, NULL);
@@ -3974,6 +4005,8 @@ static const mp_rom_map_elem_t surfer_globals_table[] = {
     {MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_surfer)},
     {MP_ROM_QSTR(MP_QSTR_init), MP_ROM_PTR(&mod_init_obj)},
     {MP_ROM_QSTR(MP_QSTR_tick), MP_ROM_PTR(&mod_tick_obj)},
+    {MP_ROM_QSTR(MP_QSTR_direct), MP_ROM_PTR(&mod_direct_obj)},
+    {MP_ROM_QSTR(MP_QSTR_direct_tick), MP_ROM_PTR(&mod_direct_tick_obj)},
     {MP_ROM_QSTR(MP_QSTR_keys), MP_ROM_PTR(&mod_keys_obj)},
     {MP_ROM_QSTR(MP_QSTR_wheel), MP_ROM_PTR(&mod_wheel_obj)},
     {MP_ROM_QSTR(MP_QSTR_screen_keyboard), MP_ROM_PTR(&mod_screen_keyboard_obj)},

@@ -307,6 +307,20 @@ typedef struct {
     /* Optional: the panel's measured refresh rate in Hz (the divisor
      * base for wait_frame). NULL → assume 60. */
     float (*frame_hz)(void);
+    /* Optional pair, for DIRECT MODE (surf_direct_begin): the caller has
+     * written the WHOLE compose target through fb_ptr and wants it
+     * shown. present_direct shows it and makes fb_ptr answer with the
+     * buffer to draw the next frame into -- WITHOUT bringing that buffer
+     * up to date, which is the entire saving: a multi-buffer backend's
+     * present copies this frame's damage forward into the next buffer,
+     * and for a caller that repaints everything that is a screen of
+     * copying to produce pixels it is about to overwrite. direct_end is
+     * called once on the way back to compositing, for whatever the
+     * backend must repair before its blitter draws again. NULL (both)
+     * means present() with one full-screen rect is already right, which
+     * it is on a single-buffer backend. */
+    void (*present_direct)(void);
+    void (*direct_end)(void);
 } surf_hal;
 
 typedef struct surf_node surf_node;
@@ -328,6 +342,38 @@ bool       surf_init(const surf_hal *hal, int16_t w, int16_t h, const surf_confi
 void       surf_deinit(void);
 surf_node *surf_screen(void);  /* surf_node_size() of it is the screen */
 void       surf_tick(void);  /* compose dirty rects + present */
+/* DIRECT MODE: the compositor stands aside and the caller draws the
+ * screen itself -- an emulator, a video player, a program that wants
+ * every pixel and none of the node tree. The price of a full-screen
+ * sprite is a screen-sized copy per frame on top of the caller's own
+ * drawing; this is that copy not happening.
+ *
+ *     if (surf_direct_begin()) {
+ *         while (running) {
+ *             int32_t stride;
+ *             uint16_t *fb = surf_direct_fb(&stride);   // EVERY frame
+ *             ... write all of it: RGB565, `stride` BYTES a row ...
+ *             surf_direct_present();
+ *         }
+ *         surf_direct_end();
+ *     }
+ *
+ * The buffer CHANGES at every present on a backend that flips, and what
+ * it holds then is some older frame, not the last one: redraw all of
+ * it, or expect ghosts. Nodes are not composed while direct mode is on
+ * (surf_tick still runs input, scrolling and tweens, and draws
+ * nothing); touches are not dispatched by surf_direct_present, so the
+ * tree underneath cannot be pressed -- read surf_touch_points. Ending
+ * it damages the whole screen, so the next surf_tick repaints the tree
+ * as it now stands.
+ *
+ * begin returns false where the backend has no fb_ptr; the caller then
+ * draws into an image behind a sprite, as before. */
+bool       surf_direct_begin(void);
+void      *surf_direct_fb(int32_t *stride_bytes);
+void       surf_direct_present(void);  /* show it; honours the frame lock */
+void       surf_direct_end(void);
+bool       surf_direct_active(void);
 /* current multitouch contacts (0 when the hal has no multi support) */
 int        surf_touch_points(surf_touch_pt *out, int max);
 /* Game mode: lock surf_tick to panel_rate/divisor fps (see hal

@@ -1971,3 +1971,37 @@ anything the panel will ever show, which is most of why bitmap faces look
 worse here than on hardware. SURF_NATIVE lands *denser* than the panel
 rather than coarser, so it errs the other way; the truth is between the
 two and neither is reachable exactly.
+
+## Direct mode: the caller draws the screen
+
+`surf_direct_begin()` / `surf_direct_fb()` / `surf_direct_present()` /
+`surf_direct_end()` (`surfer.direct(on)` and `surfer.direct_tick()` in
+Python) let a caller that repaints every pixel itself, an emulator or a
+video player or a program that wants no node tree, write straight into
+the compose target and have it shown. A full-screen sprite does the
+same job for the price of a screen-sized copy a frame; this is that
+copy not happening.
+
+- **`fb_ptr` and `present` were already enough on a single-buffer
+  backend**, so the core falls back to `present()` with one full-screen
+  rect and the SDL hal needed nothing.
+- **The P4 has a hook of its own, `present_direct`, because its
+  `present` copies the frame's damage forward into the next buffer.**
+  For a caller about to overwrite all of it that is a full-screen
+  DMA2D copy (12 ms) producing pixels nobody sees. The hook flips and
+  rotates the buffers and copies nothing. It stamps no buffer, so the
+  first ordinary present afterwards finds them all too stale and takes
+  the existing full-copy branch; there is no second set of bookkeeping.
+- **`direct_end` drops the CPU's cached lines of all three buffers.**
+  They are clean, and about to be stale the moment the PPA writes
+  memory behind them, which is `INVALIDATE_BAND`'s bug over the whole
+  screen. Ending also damages the whole screen.
+- **The buffer changes every present and holds an older frame.** That
+  is the contract, not a wart: redraw everything.
+- **Nodes are not composed while it is on, and touches are not
+  dispatched**: the tree under a picture it cannot see must not be
+  pressable. `surf_tick()` is still safe to call; it draws nothing.
+
+Runs under SDL (2026-12-20). The P4 hooks compile and HAVE NOT RUN ON
+A BOARD; three buffers, unrotated only, and anything else uses the
+fallback.

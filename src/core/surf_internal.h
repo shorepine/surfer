@@ -282,6 +282,7 @@ typedef struct {
     int             nscrollers;
     surf_dirty      dirty;
     int             frame_div;   /* game-mode frame lock; 0 = uncapped */
+    bool            direct;      /* direct mode: the caller draws, compose stands aside */
     surf_paint_ent *plist;  /* pool_cap entries */
 } surf_ctx;
 
