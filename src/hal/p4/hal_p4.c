@@ -428,9 +428,7 @@ static ppa_blend_color_mode_t blend_cm(const surf_image *img)
  * cache lines honest: the PPA wrote memory behind the cache, so they are
  * written back AND invalidated before the read, and the framebuffer
  * lines written back after the write. Written back first, so a line the
- * CPU dirtied (a textgrid cell) is never thrown away by the invalidate.
- * A strip is one pixel wide or one row high, so this is a few lines a
- * row and costs nothing a frame would notice. */
+ * CPU dirtied (a textgrid cell) is never thrown away by the invalidate. */
 static void cache_wbinv(const void *p, size_t n)
 {
     uintptr_t lo = (uintptr_t)p & ~(uintptr_t)(P4_ALIGN - 1);
@@ -446,6 +444,13 @@ static void cache_wb(const void *p, size_t n)
     esp_cache_msync((void *)lo, hi - lo, ESP_CACHE_MSYNC_FLAG_DIR_C2M);
 }
 
+/* x / 255, rounded, for x up to 255 * 255 */
+static inline uint32_t div255(uint32_t x)
+{
+    x += 128;
+    return (x + (x >> 8)) >> 8;
+}
+
 static inline uint16_t sw_blend_px(uint16_t dst, uint32_t src, uint32_t a)
 {
     if (a == 0)
@@ -454,9 +459,9 @@ static inline uint16_t sw_blend_px(uint16_t dst, uint32_t src, uint32_t a)
     uint32_t dr = (uint32_t)((dst >> 8) & 0xf8) | (dst >> 13);
     uint32_t dg = (uint32_t)((dst >> 3) & 0xfc) | ((dst >> 9) & 0x03);
     uint32_t db = (uint32_t)((dst << 3) & 0xf8) | ((dst >> 2) & 0x07);
-    uint32_t r = (sr * a + dr * (255 - a) + 127) / 255;
-    uint32_t g = (sg * a + dg * (255 - a) + 127) / 255;
-    uint32_t b = (sb * a + db * (255 - a) + 127) / 255;
+    uint32_t r = div255(sr * a + dr * (255 - a));
+    uint32_t g = div255(sg * a + dg * (255 - a));
+    uint32_t b = div255(sb * a + db * (255 - a));
     return (uint16_t)(((r & 0xf8) << 8) | ((g & 0xfc) << 3) | (b >> 3));
 }
 
@@ -472,6 +477,42 @@ static inline uint16_t rgb888_to_565(uint32_t p)
                       ((p & 0xff) >> 3));
 }
 
+/* One row of a CPU blend, a loop per format: the format and mode tests
+ * were per PIXEL, and most of a sprite's box is transparent, so a clear
+ * pixel is skipped before anything is read from or written to the
+ * framebuffer. */
+static void __attribute__((optimize("O2")))
+sw_blend_row(uint16_t *d, const uint8_t *s, int w, int format, uint32_t tint,
+             uint8_t opa)
+{
+    if (format == SURF_FMT_A8) {
+        uint16_t solid = rgb888_to_565(tint);
+        for (int x = 0; x < w; x++) {
+            uint32_t a = s[x];
+            if (a == 0)
+                continue;
+            if (opa != 255)
+                a = div255(a * opa);
+            d[x] = a == 255 ? solid : sw_blend_px(d[x], tint, a);
+        }
+    } else if (format == SURF_FMT_ARGB8888) {
+        const uint32_t *p = (const uint32_t *)s;
+        for (int x = 0; x < w; x++) {
+            uint32_t v = p[x], a = v >> 24;
+            if (a == 0)
+                continue;
+            if (opa != 255)
+                a = div255(a * opa);
+            d[x] = a == 255 ? rgb888_to_565(v) : sw_blend_px(d[x], v, a);
+        }
+    } else {
+        const uint16_t *p = (const uint16_t *)s;
+        for (int x = 0; x < w; x++)
+            d[x] = opa == 255 ? p[x]
+                              : sw_blend_px(d[x], rgb565_to_888(p[x]), opa);
+    }
+}
+
 /* mode: 0 fill (c), 1 copy (src, alpha ignored), 2 blend (src, opa) */
 static void sw_strip(int mode, const surf_image *src, surf_rect sr,
                      surf_point dst, surf_color c, uint8_t opa)
@@ -480,14 +521,29 @@ static void sw_strip(int mode, const surf_image *src, surf_rect sr,
         return;
     int bpp = src ? bytespp(src) : 2;
     uint32_t tint = src ? rgb565_to_888(src->tint) : 0;
+    /* ONE SYNC FOR THE WHOLE BLOCK, NOT THREE A ROW. A cache op costs its
+     * fixed overhead far more than its lines: per row it was ~40 us
+     * whatever the width, 6.5 ms for a 90x90 sprite the PPA blends in 2
+     * (ELECROW_V1, 2026-12-22), and it took parallax from 30 fps to 24.
+     * The span covers the pixels between the rows too, which is why it is
+     * written back before it is invalidated. */
+    uint16_t *d0 = (uint16_t *)S.fb + (int32_t)dst.y * S.cfg.w + dst.x;
+    size_t dspan = ((size_t)(sr.h - 1) * S.cfg.w + sr.w) * 2;
+    cache_wbinv(d0, dspan);
+    if (src)
+        cache_wbinv((const uint8_t *)src->pixels +
+                        (int32_t)sr.y * src->stride + (int32_t)sr.x * bpp,
+                    (size_t)(sr.h - 1) * src->stride + (size_t)sr.w * bpp);
     for (int y = 0; y < sr.h; y++) {
-        uint16_t *d = (uint16_t *)S.fb + (int32_t)(dst.y + y) * S.cfg.w + dst.x;
+        uint16_t *d = d0 + (int32_t)y * S.cfg.w;
         const uint8_t *s = NULL;
-        cache_wbinv(d, (size_t)sr.w * 2);
         if (src) {
             s = (const uint8_t *)src->pixels + (int32_t)(sr.y + y) * src->stride +
                 (int32_t)sr.x * bpp;
-            cache_wbinv(s, (size_t)sr.w * bpp);
+        }
+        if (mode == 2) {
+            sw_blend_row(d, s, sr.w, src->format, tint, opa);
+            continue;
         }
         for (int x = 0; x < sr.w; x++) {
             if (mode == 0) {
@@ -510,8 +566,8 @@ static void sw_strip(int mode, const surf_image *src, surf_rect sr,
             else
                 d[x] = sw_blend_px(d[x], p, a * opa / 255);
         }
-        cache_wb(d, (size_t)sr.w * 2);
     }
+    cache_wb(d0, dspan);
 }
 
 static void h_blend_even(const surf_image *src, surf_rect sr, surf_point dst,
@@ -522,8 +578,9 @@ static void h_blend_even(const surf_image *src, surf_rect sr, surf_point dst,
  * blend of a glyph-sized block from a font atlas (8x8 to 77x59), one
  * after 41k ops, one after 236k, and an op queued behind it never ran
  * either, so it is the engine and not IDF's queue. A block that size
- * costs the CPU about what the PPA's ~85 us of setup costs anyway, and
- * text is most of what gets blended. Below this many pixels, sw_strip
+ * costs the CPU about what the PPA charges for it (90x90, mostly clear:
+ * 3.0 ms of tick against 2.8) -- true only since sw_strip syncs the
+ * cache once per block, see there. Below this many pixels, sw_strip
  * draws it. */
 #define SW_BLEND_MAX_PX 8192
 
